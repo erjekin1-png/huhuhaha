@@ -1,12 +1,15 @@
-// Token Radar model, radar-5 — ONE file for main.ts (Node) and the dashboard.
+// Token Radar model, radar-7 — ONE file for main.ts (Node) and the dashboard.
 // Classic script, sets globalThis.MODEL. No Node APIs, no Date.now(), no
 // Math.random() — deterministic. launch = tvl x multiple, FITTED: log(multiple)
-// on log TVL, its square (size curve bends), 7d growth, chain count, shrunk
-// family effect. Each term tested twice (leave-one-out, walk-forward), kept
-// only when removing it worsens BOTH. Odds = logistic on dated peers (log
-// TVL, age, family token rate, shrunk), survival-conditional. implied =
-// launch x odds. Farm verdict = waterfall (5% pool over farmers, minus gas,
-// time $20/hr, T-bill cost); FARM / MARGINAL / SKIP by net/hour.
+// on log TVL, its square, 7d growth, chain count, shrunk FAMILY effect
+// (11 families, K=5). Category K=2 wins both held-out tests but loses WF80
+// and two rolling folds, and with house-rule odds it pushes the board above
+// the top-10 benchmark — held (see BUILD-REPORT-v6).
+// Odds = logistic (log TVL, age, family token rate, 7d growth), survival-
+// conditional, trained ONLY on the 518 dated peers that are rankable or
+// already have a token (house rule). implied = launch x odds.
+// Farm = waterfall (5% pool over farmers, minus gas, time $20/hr, T-bill on
+// a $10,000 deposit); FARM at $25/hr.
 
 function mulberry32(a) { return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 function median(v) { if (!v.length) return null; const s = [...v].sort((a, b) => a - b), m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
@@ -30,23 +33,22 @@ function logitFit(X, y, iters) {
   }
   return w;
 }
-// The 53 snapshot categories, grouped into 11 families for a stable effect.
+// 53 categories -> 11 families.
 function familyOf(cat) {
   const c = (cat || '').toLowerCase();
-  if (/lend|cdp|collateral|uncollateral/.test(c)) return 'Lending';
+  if (/lend|cdp|collateral/.test(c)) return 'Lending';
   if (/dex|leveraged farm/.test(c)) return 'DEX';
   if (/yield|farm|aggregator|liquidity manager/.test(c)) return 'Yield';
   if (/bridge|cross chain/.test(c)) return 'Bridge';
-  if (/stak|restak/.test(c)) return 'Staking';
+  if (/stak/.test(c)) return 'Staking';
   if (/perpetual|derivative|options|synthetic|basis trad/.test(c)) return 'Derivatives';
-  if (/stable|rwa|reserve|algo-stable|dual-token/.test(c)) return 'Stable/RWA';
+  if (/stable|rwa|reserve|dual-token/.test(c)) return 'Stable/RWA';
   if (/prediction|insurance|payment|launchpad|governance|indexes|dor|otc|nft|privacy|token locker/.test(c)) return 'Other services';
-  if (/chain|anchor btc|decentralized btc|restaked btc/.test(c)) return 'Chain/BTC';
-  if (/cex|cedefi|crypto card|onchain capital|risk curators|collateral management/.test(c)) return 'CeFi/Curators';
+  if (/chain|btc/.test(c)) return 'Chain/BTC';
+  if (/cex|cedefi|crypto card|onchain capital|risk curators/.test(c)) return 'CeFi/Curators';
   if (/ai/.test(c)) return 'AI';
   return 'Other';
 }
-// USD per transaction on a chain (gas).
 function txCost(chain) {
   const c = (chain || '').toLowerCase();
   if (c.includes('ethereum')) return 3.5;
@@ -58,8 +60,26 @@ function txCost(chain) {
 }
 const SHRINK_K = 5, MULT_MIN = 0.01, MULT_MAX = 5.0, UNKNOWN_AGE = 365;
 const AIRDROP_SHARE = 0.05, TIME_RATE = 20, TBILL = 0.04, BOOT_N = 200, BOOT_SEED = 20261204;
+const PLAN_CAPITAL = 10000, FARM_MIN_HOUR = 25;
+// House launch-candidate rule (competition.yaml:206), same as lib/model.ts.
+const HOUSE_EXCL = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
+const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
+const EXCH_PREFIX = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
+function hasToken(p) { return p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null; }
+function isRankablePeer(p) {
+  if (hasToken(p)) return false;
+  if (p.category !== null && HOUSE_EXCL.has(p.category)) return false;
+  if (VERSIONED.test(p.name) || WRAPPED_WORD.test(p.name) || EXCH_PREFIX.test(p.name)) return false;
+  return true;
+}
 function pricedPeers(ps) { return ps.filter(p => p.mcap_usd > 0 && p.tvl_usd > 0 && p.listed_at).map(p => ({ tvl: p.tvl_usd, mcap: p.mcap_usd, age: p.age_days, growth: p.change_7d ?? 0, chains: p.chains.length, family: familyOf(p.category) })); }
-function datedPeers(ps) { return ps.filter(p => p.listed_at).map(p => ({ age: p.age_days, logTvl: Math.log(Math.max(p.tvl_usd, 1)), has: (p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null) ? 1 : 0, family: familyOf(p.category) })); }
+// Dated peers (growth 7d, 0 when unknown). Trained ONLY on the 518 dated
+// peers that are rankable or already have a token: the 127 set-aside
+// pre-token protocols can never appear on the board. No off-list flag
+// (watchlist is pre-token by construction; a fitted coefficient inverts
+// the board).
+function datedPeers(ps) { return ps.filter(p => p.listed_at).filter(p => hasToken(p) || isRankablePeer(p)).map(p => ({ age: p.age_days, logTvl: Math.log(Math.max(p.tvl_usd, 1)), has: hasToken(p) ? 1 : 0, family: familyOf(p.category), growth: p.change_7d ?? 0 })); }
 function valueFeats(peer, use) {
   const f = [1, Math.log(peer.tvl)];
   if (use.growth) f.push(peer.growth / 100);
@@ -69,7 +89,10 @@ function valueFeats(peer, use) {
   if (use.noise) f.push(peer.noise / 100);
   return f;
 }
-// Fit log(mcap/TVL) on the peers. Family effect: mean residual per family, shrunk by n/(n+K).
+// Fit log(mcap/TVL). Family effect: mean residual per family, shrunk
+// n/(n+K), K=5. Category K=2 wins both held-out tests (LOO x2.50 vs x2.69,
+// WF x2.51 vs x2.72) but loses WF80 and two rolling folds, and with the
+// house-rule odds it pushes the board above the benchmark — held.
 function fitValue(peers, use) {
   const y = peers.map(p => Math.log(p.mcap / p.tvl));
   const X = peers.map(p => valueFeats(p, use));
@@ -89,9 +112,7 @@ function predictLogRatio(p, vm) {
   return v;
 }
 function predictMultiple(p, vm) { return Math.min(MULT_MAX, Math.max(MULT_MIN, Math.exp(predictLogRatio(p, vm)))); }
-// Family token rate: the share of dated peers in a family that have a token,
-// shrunk toward the base rate (K = SHRINK_K). Fitted from the snapshot's own
-// dated peers, at runtime.
+// Family token rate: share of dated peers in a family with a token, shrunk to base.
 function famRateMap(dated, baseRate) {
   const fams = {};
   for (const d of dated) { const r = fams[d.family] || (fams[d.family] = { has: 0, n: 0 }); r.has += d.has; r.n++; }
@@ -99,28 +120,31 @@ function famRateMap(dated, baseRate) {
   for (const f of Object.keys(fams)) map[f] = (fams[f].has + SHRINK_K * baseRate) / (fams[f].n + SHRINK_K);
   return map;
 }
-// Fit logit(has-token) = b0 + b1*(logTVL-17) + b2*ageYears + b3*familyTokenRate.
+// Fit logit(has-token) on the 518 house-rule dated peers: b0 + b1*(logTVL-17)
+// + b2*ageYears + b3*familyTokenRate + b4*growth/100. An off-list term was
+// tested and rejected (it exploits the watchlist's construction).
 function fitOdds(dated) {
   const y = dated.map(d => d.has);
   const baseRate = y.reduce((s, v) => s + v, 0) / y.length;
   const famRate = famRateMap(dated, baseRate);
-  const X = dated.map(d => [1, d.logTvl - 17, d.age / 365, famRate[d.family] ?? baseRate]);
+  const X = dated.map(d => [1, d.logTvl - 17, d.age / 365, famRate[d.family] ?? baseRate, (d.growth ?? 0) / 100]);
   const w = logitFit(X, y, 1200);
   const aMax = Math.max(...dated.map(d => d.age));
   return { w, aMax, baseRate: +baseRate.toFixed(3), n: dated.length, famRate };
 }
-function tokenProbAt(p, om, ageDays) { return sigmoid(om.w[0] + om.w[1] * (Math.log(Math.max(p.tvl_usd, 1)) - 17) + om.w[2] * (ageDays / 365) + om.w[3] * (om.famRate[familyOf(p.category)] ?? om.baseRate)); }
-// Survival-conditional odds: P(token by the oldest cohort age, given none by its own age).
+function tokenProbAt(p, om, ageDays) { return sigmoid(om.w[0] + om.w[1] * (Math.log(Math.max(p.tvl_usd, 1)) - 17) + om.w[2] * (ageDays / 365) + om.w[3] * (om.famRate[familyOf(p.category)] ?? om.baseRate) + om.w[4] * ((p.change_7d ?? 0) / 100)); }
+// Survival-conditional odds: P(token by oldest cohort age | none by own age).
 function predictOdds(p, om) {
   const a = p.age_days ?? UNKNOWN_AGE;
   const odds = (tokenProbAt(p, om, om.aMax) - tokenProbAt(p, om, a)) / Math.max(1e-9, 1 - tokenProbAt(p, om, a));
   return Math.min(0.99, Math.max(0.01, odds));
 }
-// One farm step: day, phase, text, cost in $, minutes of active time, tx count.
+// One farm step: day, phase, text, cost $, minutes, tx count.
 function farmPlan(p, age) {
   const chain = p.chains.length ? p.chains[0] : 'its main chain';
   const gas = txCost(chain);
-  const capital = p.tvl_usd >= 5e9 ? 250 : p.tvl_usd >= 1e9 ? 150 : p.tvl_usd >= 1e8 ? 100 : 50;
+  // One flat $10,000 deposit (T-bill cost is real, $33-66).
+  const capital = PLAN_CAPITAL;
   const hold = age === null || age === undefined ? 30 : age < 180 ? 60 : age < 365 ? 45 : 30;
   const c = (p.category || '').toLowerCase(), name = p.name;
   let core;
@@ -160,8 +184,8 @@ function farmStepStrings(p, age) {
     return str;
   });
 }
-// Verdict waterfall: pool (5% of launch value) over farmers, minus gas,
-// time at $20/hr, and the T-bill cost of the deposit.
+// Verdict waterfall: pool (5% of launch) over farmers, minus gas, time
+// $20/hr, T-bill. FARM needs $25/hr.
 function farmVerdict(p, launchValue, plan) {
   const farmers = Math.min(100000, Math.max(25, Math.round(p.tvl_usd / 10000)));
   const pool = AIRDROP_SHARE * launchValue;
@@ -172,11 +196,10 @@ function farmVerdict(p, launchValue, plan) {
   const oppCost = plan.capital * TBILL * (plan.hold / 365);
   const net = gross - fees - timeCost - oppCost;
   const netHour = hours > 0 ? net / hours : net;
-  const verdict = netHour >= 15 ? 'FARM' : netHour >= 0 ? 'MARGINAL' : 'SKIP';
+  const verdict = netHour >= FARM_MIN_HOUR ? 'FARM' : netHour >= 0 ? 'MARGINAL' : 'SKIP';
   const sens = f => { const n2 = (pool * f) / farmers - fees - timeCost - oppCost; return +(hours > 0 ? n2 / hours : n2).toFixed(1); };
   return { verdict, farmers, pool: Math.round(pool), gross: +gross.toFixed(2), fees: +fees.toFixed(2), hours: +hours.toFixed(1), timeCost: +timeCost.toFixed(2), oppCost: +oppCost.toFixed(2), net: +net.toFixed(2), netHour: +netHour.toFixed(1), sensHalf: sens(0.5), sensDouble: sens(2) };
 }
-// FNV-1a hash of the board's (slug, implied) pairs.
 function checksum(board) {
   let h = 0x811c9dc5;
   for (const r of board) { const s = r.slug + ':' + r.implied_value_usd + ';'; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } }
@@ -184,8 +207,9 @@ function checksum(board) {
 }
 function r4(n) { return Math.round(n * 1e4) / 1e4; }
 globalThis.MODEL = {
-  MODEL_VERSION: 'radar-5', familyOf, txCost, median, mulberry32, ols, logitFit, sigmoid,
+  MODEL_VERSION: 'radar-7', familyOf, txCost, median, mulberry32, ols, logitFit, sigmoid,
   pricedPeers, datedPeers, fitValue, predictLogRatio, predictMultiple, fitOdds, tokenProbAt, predictOdds,
   farmPlan, farmStepStrings, farmVerdict, checksum, r4,
   SHRINK_K, MULT_MIN, MULT_MAX, UNKNOWN_AGE, AIRDROP_SHARE, TIME_RATE, TBILL, BOOT_N, BOOT_SEED,
+  PLAN_CAPITAL, FARM_MIN_HOUR,
 };
