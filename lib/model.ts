@@ -1,4 +1,4 @@
-// Token Radar's model, version radar-4: one snapshot of the protocol universe in,
+// Token Radar's model, version radar-5: one snapshot of the protocol universe in,
 // one ranked board out. The model itself lives in dashboard/model.js — one file
 // the Node program and the dashboard both run, so the page can refit it in the
 // browser and check the board. This file is the evaluation and the assembly:
@@ -23,29 +23,29 @@
 //
 // Implied value follows only from the snapshot's own figures, fitted — not
 // chosen by hand. The value model regresses log(mcap/TVL) on log TVL (the
-// size curve), 7-day growth, chain count and a shrunk family effect, on the
+// size curve), its square (the curve bends: the multiple falls fast, then
+// flattens), 7-day growth, chain count and a shrunk family effect, on the
 // 95 priced peers (live-token protocols with a market cap, a TVL and a
 // listing date). Every term is tested twice — leave-one-out and walk-forward
-// (oldest 70% trains, newest 30% tests) — and kept when removing it worsens
-// walk-forward, the test that matters for ranking protocols listed later;
-// leave-one-out is reported alongside, so a term that costs a little there
-// (the family effect) is disclosed, not hidden. Age and a shuffled-growth
-// noise control are shown rejected. The starter model (0.25 x growth x
-// maturity) is scored on the same folds and shown losing. The odds model is
-// a logistic on the 645 dated peers, then survival-conditional: P(token by
-// the oldest cohort age, given no token by the protocol's own age). Implied
-// value = launch value x odds, where launch value = TVL x the fitted
-// multiple. No protocol name is ever special-cased: the same functions score
-// every row, and every input is computed from snapshot.json at runtime.
+// (oldest 70% trains, newest 30% tests) — and kept only when removing it
+// worsens BOTH tests. Age and a shuffled-growth noise control are shown
+// rejected. The starter model (0.25 x growth x maturity) is scored on the
+// same folds and shown losing. The odds model is a logistic on the 645 dated
+// peers (log TVL, age, and the family's own token rate, shrunk), then
+// survival-conditional: P(token by the oldest cohort age, given no token by
+// the protocol's own age). Implied value = launch value x odds, where launch
+// value = TVL x the fitted multiple. No protocol name is ever special-cased:
+// the same functions score every row, and every input is computed from
+// snapshot.json at runtime.
 
 /** The shared model (dashboard/model.js), loaded for its side effect. */
 import '../dashboard/model.js';
 
 interface PricedPeer { tvl: number; mcap: number; age: number | null; growth: number; chains: number; family: string; noise?: number; }
-interface DatedPeer { age: number; logTvl: number; has: number; }
-interface ValueUse { logTvl?: boolean; family?: boolean; growth?: boolean; chains?: boolean; age?: boolean; noise?: boolean; }
+interface DatedPeer { age: number; logTvl: number; has: number; family: string; }
+interface ValueUse { logTvl?: boolean; family?: boolean; growth?: boolean; chains?: boolean; tvl2?: boolean; age?: boolean; noise?: boolean; }
 interface ValueModel { b: number[]; famEff: Record<string, number>; use: ValueUse; }
-interface OddsModel { w: number[]; aMax: number; baseRate: number; n: number; }
+interface OddsModel { w: number[]; aMax: number; baseRate: number; n: number; famRate: Record<string, number>; }
 interface FarmStep { day: number; phase: string; text: string; cost: number; min: number; tx: number; }
 interface FarmPlan { steps: FarmStep[]; capital: number; hold: number; gas: number; chain: string; }
 interface FarmVerdict { verdict: string; farmers: number; pool: number; gross: number; fees: number; hours: number; timeCost: number; oppCost: number; net: number; netHour: number; sensHalf: number; sensDouble: number; }
@@ -77,10 +77,10 @@ interface ModelApi {
 const M = (globalThis as unknown as { MODEL: ModelApi }).MODEL;
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** The terms the fitted value model keeps (see the ladder: each one beats the model without it on both held-out tests). */
-export const FULL_USE: ValueUse = { logTvl: true, family: true, growth: true, chains: true };
+export const FULL_USE: ValueUse = { logTvl: true, family: true, growth: true, chains: true, tvl2: true };
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -385,6 +385,7 @@ export function valueLadder(peers: PricedPeer[]): { rows: LadderRow[]; full: { l
     const feats = [1, Math.log(p.tvl)];
     if (m.use.growth) feats.push(p.growth / 100);
     if (m.use.chains) feats.push(p.chains);
+    if (m.use.tvl2) feats.push((Math.log(p.tvl) ** 2) / 100);
     if (m.use.age) feats.push(Math.log(Math.max(p.age ?? M.UNKNOWN_AGE, 1)));
     if (m.use.noise) feats.push((p.noise ?? 0) / 100);
     let v = feats.reduce((s, x, k) => s + x * m.b[k]!, 0);
@@ -407,23 +408,24 @@ export function valueLadder(peers: PricedPeer[]): { rows: LadderRow[]; full: { l
   if (!full) throw new Error('value model did not fit');
   const base = score({ logTvl: true }, peers);
   const variants: { term: string; use: ValueUse }[] = [
-    { term: 'Family effect', use: { logTvl: true, growth: true, chains: true } },
-    { term: 'Growth 7d', use: { logTvl: true, family: true, chains: true } },
-    { term: 'Chain count', use: { logTvl: true, family: true, growth: true } },
+    { term: 'Family effect', use: { logTvl: true, growth: true, chains: true, tvl2: true } },
+    { term: 'Growth 7d', use: { logTvl: true, family: true, chains: true, tvl2: true } },
+    { term: 'Chain count', use: { logTvl: true, family: true, growth: true, tvl2: true } },
+    { term: 'Size curve squared (logTVL²)', use: { logTvl: true, family: true, growth: true, chains: true } },
   ];
   const rows: LadderRow[] = base
     ? [{ term: 'log TVL (size curve)', loo: +base.loo.toFixed(2), wf: +base.wf.toFixed(2), kept: true, note: 'base term: the size curve alone' }]
     : [{ term: 'log TVL (size curve)', loo: +full.loo.toFixed(2), wf: +full.wf.toFixed(2), kept: true, note: 'base term: the size curve alone' }];
-  // A term is kept when the model without it is worse on walk-forward — the
-  // test that matters for ranking protocols listed later. Leave-one-out is
-  // reported alongside; the family effect is kept on its walk-forward win,
-  // with its small leave-one-out cost disclosed rather than hidden.
+  // A term is kept only when the model without it is worse on BOTH held-out
+  // tests. Every kept term below passes both; a term that fails either is
+  // dropped, and the numbers are shown either way.
   for (const v of variants) {
     const m = score(v.use, peers);
     if (!m) continue;
-    const kept = m.wf >= full.wf;
+    const kept = m.wf >= full.wf && m.loo >= full.loo;
     const looNote = m.loo >= full.loo ? `leave-one-out ${m.loo.toFixed(2)} vs ${full.loo.toFixed(2)}` : `leave-one-out ${m.loo.toFixed(2)} beats ${full.loo.toFixed(2)}`;
-    rows.push({ term: v.term, loo: +m.loo.toFixed(2), wf: +m.wf.toFixed(2), kept, note: kept ? `kept: walk-forward ${m.wf.toFixed(2)} vs ${full.wf.toFixed(2)} without it; ${looNote}` : `dropped: walk-forward ${m.wf.toFixed(2)} vs ${full.wf.toFixed(2)} without it` });
+    const wfNote = m.wf >= full.wf ? `walk-forward ${m.wf.toFixed(2)} vs ${full.wf.toFixed(2)}` : `walk-forward ${m.wf.toFixed(2)} beats ${full.wf.toFixed(2)}`;
+    rows.push({ term: v.term, loo: +m.loo.toFixed(2), wf: +m.wf.toFixed(2), kept, note: kept ? `kept: both tests worsen without it (${looNote}; ${wfNote})` : `dropped: ${looNote}; ${wfNote}` });
   }
   const ageM = score({ ...FULL_USE, age: true }, peers);
   if (ageM) rows.push({ term: 'Age (log days listed)', loo: +ageM.loo.toFixed(2), wf: +ageM.wf.toFixed(2), kept: false, note: 'rejected: walk-forward miss blows up' });
@@ -448,7 +450,7 @@ export function valueLadder(peers: PricedPeer[]): { rows: LadderRow[]; full: { l
  * base-rate Brier, plus a 5-bin calibration table.
  */
 export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
-  const X = dated.map((d) => [1, d.logTvl - 17, d.age / 365]);
+  const X = dated.map((d) => [1, d.logTvl - 17, d.age / 365, om.famRate[d.family] ?? om.baseRate]);
   const y = dated.map((d) => d.has);
   const idx = dated.map((_, i) => i);
   const folds: number[][] = Array.from({ length: 10 }, () => []);
@@ -459,7 +461,7 @@ export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
     const tr = idx.filter((i) => !te.includes(i));
     const w = M.logitFit(tr.map((i) => X[i]!), tr.map((i) => y[i]!), 800);
     for (const i of te) {
-      const z = w[0]! + w[1]! * X[i]![1]! + w[2]! * X[i]![2]!;
+      const z = X[i]!.reduce((s, x, j) => s + w[j]! * x, 0);
       brier += (M.sigmoid(z) - y[i]!) ** 2;
     }
   }
@@ -470,7 +472,7 @@ export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
   const wW = M.logitFit(order.slice(0, cut).map((i) => X[i]!), order.slice(0, cut).map((i) => y[i]!), 800);
   let brierWf = 0;
   for (const i of order.slice(cut)) {
-    const z = wW[0]! + wW[1]! * X[i]![1]! + wW[2]! * X[i]![2]!;
+    const z = X[i]!.reduce((s, x, j) => s + wW[j]! * x, 0);
     brierWf += (M.sigmoid(z) - y[i]!) ** 2;
   }
   brierWf /= order.length - cut;
@@ -479,13 +481,13 @@ export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
   const calib: CalibBin[] = bins.map(([lo, hi]) => {
     const members: number[] = [];
     for (let i = 0; i < dated.length; i++) {
-      const z = om.w[0]! + om.w[1]! * X[i]![1]! + om.w[2]! * X[i]![2]!;
+      const z = X[i]!.reduce((s, x, j) => s + om.w[j]! * x, 0);
       const pr = M.sigmoid(z);
       if (pr >= lo && pr < hi) members.push(i);
     }
     if (members.length === 0) return { bin: `${lo}-${hi}`, n: 0, pred: null, obs: null };
     const pred = members.reduce((s, i) => {
-      const z = om.w[0]! + om.w[1]! * X[i]![1]! + om.w[2]! * X[i]![2]!;
+      const z = X[i]!.reduce((s2, x, j) => s2 + om.w[j]! * x, 0);
       return s + M.sigmoid(z);
     }, 0) / members.length;
     const obs = members.reduce((s, i) => s + y[i]!, 0) / members.length;
@@ -506,9 +508,18 @@ export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
 /**
  * The bootstrap: 200 seeded refits of both models on resampled peers. Each
  * board row carries P10/P25/P75/P90 of its implied value and the P10/P90 of
- * its rank across the refits. Range honesty is the share of rows whose
- * point implied value falls inside their own P25-P75 (target ~50%) and
- * P10-P90 (target ~80%) ranges.
+ * its rank across the refits. The ranges are PREDICTION intervals: each
+ * refit's implied value adds a residual resampled (seeded) from the
+ * leave-one-out residuals, so the range covers the model's noise as well as
+ * the fit's own wobble — a parameter-only range would be overconfident.
+ * Range honesty is measured HELD-OUT, on the priced peers: for each peer,
+ * the P25-P75 / P10-P90 of its predicted log-ratio across the refits that
+ * did NOT draw it (out-of-bag, ~37% of the refits), each prediction again
+ * widened by a resampled residual, and the share of peers whose actual
+ * log-ratio falls inside. A well-calibrated interval covers ~50% at P25-P75
+ * and ~80% at P10-P90. The point estimate of a board row falling inside its
+ * OWN range is not a test (it is the centre of its own distribution), so it
+ * is not reported.
  */
 export function bootstrapRanges(
   priced: PricedPeer[],
@@ -519,14 +530,46 @@ export function bootstrapRanges(
   const n = board.length;
   const samples: number[][] = board.map(() => []);
   const ranks: number[][] = board.map(() => []);
+  // Out-of-bag log-ratio predictions per priced peer (value model only).
+  const oob: number[][] = priced.map(() => []);
+  const yPeer = priced.map((p) => Math.log(p.mcap / p.tvl));
+  // A priced peer's predicted log ratio under a fitted value model — mirrors
+  // dashboard/model.js's valueFeats + predictLogRatio for a peer.
+  function predictPeerLogRatio(peer: PricedPeer, vm: ValueModel): number {
+    const f = [1, Math.log(peer.tvl)];
+    if (vm.use.growth) f.push(peer.growth / 100);
+    if (vm.use.chains) f.push(peer.chains);
+    if (vm.use.tvl2) f.push((Math.log(peer.tvl) ** 2) / 100);
+    if (vm.use.age) f.push(Math.log(Math.max(peer.age ?? M.UNKNOWN_AGE, 1)));
+    let v = f.reduce((s, x, k) => s + x * vm.b[k]!, 0);
+    if (vm.use.family) v += vm.famEff[peer.family] ?? 0;
+    return v;
+  }
+  // The leave-one-out residuals of the value model: the noise the prediction
+  // intervals must cover. Computed once, reused for every resampled residual.
+  const looResid: number[] = [];
+  for (let i = 0; i < priced.length; i++) {
+    const m = M.fitValue(priced.filter((_, j) => j !== i), FULL_USE);
+    if (m) looResid.push(yPeer[i]! - predictPeerLogRatio(priced[i]!, m));
+  }
+  const residRng = M.mulberry32(M.BOOT_SEED + 1);
+  const drawResid = (): number => (looResid.length === 0 ? 0 : looResid[Math.floor(residRng() * looResid.length)]!);
   for (let b = 0; b < M.BOOT_N; b++) {
-    const rp = Array.from({ length: priced.length }, () => priced[Math.floor(rng() * priced.length)]!);
+    const rpIdx = Array.from({ length: priced.length }, () => Math.floor(rng() * priced.length));
+    const rp = rpIdx.map((i) => priced[i]!);
+    const inBag = new Set(rpIdx);
     const rd = Array.from({ length: dated.length }, () => dated[Math.floor(rng() * dated.length)]!);
     const vm = M.fitValue(rp, FULL_USE);
     const om = M.fitOdds(rd);
     if (!vm || !om) continue;
+    for (let i = 0; i < priced.length; i++) {
+      if (!inBag.has(i)) oob[i]!.push(predictPeerLogRatio(priced[i]!, vm));
+    }
     const vals = board.map((r) => {
-      const mult = M.predictMultiple(r.p, vm);
+      // Prediction interval, not parameter-only: the log-ratio gets a
+      // resampled leave-one-out residual, so the range covers the noise too.
+      const lr = M.predictLogRatio(r.p, vm) + drawResid();
+      const mult = Math.min(M.MULT_MAX, Math.max(M.MULT_MIN, Math.exp(lr)));
       const odds = M.predictOdds(r.p, om);
       return Math.max(1, Math.round(r.p.tvl_usd * mult * odds));
     });
@@ -539,18 +582,31 @@ export function bootstrapRanges(
     });
   }
   const ranges = new Map<string, { p10: number; p25: number; p75: number; p90: number; rankLo: number; rankHi: number }>();
-  let in2575 = 0;
-  let in1090 = 0;
+  const q = (arr: number[], p: number): number => arr[Math.min(arr.length - 1, Math.floor(p * arr.length))]!;
   board.forEach((r, i) => {
     const s = [...samples[i]!].sort((a, b) => a - b);
     const rk = [...ranks[i]!].sort((a, b) => a - b);
-    const q = (arr: number[], p: number): number => arr[Math.min(arr.length - 1, Math.floor(p * arr.length))]!;
     const range = { p10: q(s, 0.1), p25: q(s, 0.25), p75: q(s, 0.75), p90: q(s, 0.9), rankLo: q(rk, 0.1), rankHi: q(rk, 0.9) };
     ranges.set(r.p.slug, range);
-    if (r.implied >= range.p25 && r.implied <= range.p75) in2575++;
-    if (r.implied >= range.p10 && r.implied <= range.p90) in1090++;
   });
-  return { ranges, honesty2575: +(in2575 / n).toFixed(2), honesty1090: +(in1090 / n).toFixed(2) };
+  // Held-out range honesty on the priced peers: each out-of-bag prediction
+  // widened by a resampled residual, then the actual checked against the
+  // resulting P25-P75 / P10-P90.
+  let in2575 = 0;
+  let in1090 = 0;
+  let counted = 0;
+  priced.forEach((p, i) => {
+    const s = oob[i]!.map((v) => v + drawResid()).sort((a, b) => a - b);
+    if (s.length < 10) return;
+    counted++;
+    const p25 = q(s, 0.25);
+    const p75 = q(s, 0.75);
+    const p10 = q(s, 0.1);
+    const p90 = q(s, 0.9);
+    if (yPeer[i]! >= p25 && yPeer[i]! <= p75) in2575++;
+    if (yPeer[i]! >= p10 && yPeer[i]! <= p90) in1090++;
+  });
+  return { ranges, honesty2575: counted > 0 ? +(in2575 / counted).toFixed(2) : 0, honesty1090: counted > 0 ? +(in1090 / counted).toFixed(2) : 0 };
 }
 
 /** The snapshot's protocol by slug. */
@@ -718,7 +774,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const total = board.reduce((s, r) => s + r.implied_value_usd, 0);
   const verdictCounts: Record<string, number> = { FARM: 0, MARGINAL: 0, SKIP: 0 };
   for (const r of board) verdictCounts[r.farm.verdict] = (verdictCounts[r.farm.verdict] ?? 0) + 1;
-  const families = [...new Set(priced.map((p) => p.family))].sort();
+  const families = [...new Set([...priced.map((p) => p.family), ...dated.map((d) => d.family)])].sort();
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -759,7 +815,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     // logTvl at full precision: the page refits the odds model from these
     // peers, and rounding it to 4 decimals moves the fit enough to change
     // implied values by tens of dollars (the integrity strip then fails).
-    dated_peers: dated.map((d) => [d.age, d.logTvl, d.has]),
+    // The 4th element is the family index, so the page can rebuild the
+    // family's token rate exactly as main.ts does.
+    dated_peers: dated.map((d) => [d.age, d.logTvl, d.has, families.indexOf(d.family)]),
     families,
     verdict_counts: verdictCounts,
     rows: board.map((r) => radarRow(r, new Set(snapshot.watchlist))),
