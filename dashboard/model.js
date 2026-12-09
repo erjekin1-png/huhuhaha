@@ -1,16 +1,12 @@
-// Token Radar model, radar-4 — ONE file used by main.ts (Node) and the dashboard
-// (browser). As a classic script it sets globalThis.MODEL. No Node APIs, no
-// Date.now(), no Math.random() — deterministic, so two runs are byte-identical.
-//   launch value = tvl x multiple, the FITTED median mcap/TVL: log(multiple)
-//   regressed on log TVL (size curve), 7d growth, chain count, plus a shrunk
-//   family effect. Terms are tested twice (leave-one-out and walk-forward)
-//   and kept when removing them worsens walk-forward; the ladder, the noise
-//   control and the starter check live in lib/model.ts and are shown on the page.
-//   token odds = logistic on dated peers, then survival-conditional.
-//   implied value = launch value x odds.
-//   farm verdict = waterfall: airdrop pool (5% of launch value) over estimated
-//   farmers, minus gas, minus time at $20/hr, minus the T-bill cost of the
-//   deposit; FARM / MARGINAL / SKIP by net per hour.
+// Token Radar model, radar-5 — ONE file for main.ts (Node) and the dashboard.
+// Classic script, sets globalThis.MODEL. No Node APIs, no Date.now(), no
+// Math.random() — deterministic. launch = tvl x multiple, FITTED: log(multiple)
+// on log TVL, its square (size curve bends), 7d growth, chain count, shrunk
+// family effect. Each term tested twice (leave-one-out, walk-forward), kept
+// only when removing it worsens BOTH. Odds = logistic on dated peers (log
+// TVL, age, family token rate, shrunk), survival-conditional. implied =
+// launch x odds. Farm verdict = waterfall (5% pool over farmers, minus gas,
+// time $20/hr, T-bill cost); FARM / MARGINAL / SKIP by net/hour.
 
 function mulberry32(a) { return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 function median(v) { if (!v.length) return null; const s = [...v].sort((a, b) => a - b), m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
@@ -63,11 +59,12 @@ function txCost(chain) {
 const SHRINK_K = 5, MULT_MIN = 0.01, MULT_MAX = 5.0, UNKNOWN_AGE = 365;
 const AIRDROP_SHARE = 0.05, TIME_RATE = 20, TBILL = 0.04, BOOT_N = 200, BOOT_SEED = 20261204;
 function pricedPeers(ps) { return ps.filter(p => p.mcap_usd > 0 && p.tvl_usd > 0 && p.listed_at).map(p => ({ tvl: p.tvl_usd, mcap: p.mcap_usd, age: p.age_days, growth: p.change_7d ?? 0, chains: p.chains.length, family: familyOf(p.category) })); }
-function datedPeers(ps) { return ps.filter(p => p.listed_at).map(p => ({ age: p.age_days, logTvl: Math.log(Math.max(p.tvl_usd, 1)), has: (p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null) ? 1 : 0 })); }
+function datedPeers(ps) { return ps.filter(p => p.listed_at).map(p => ({ age: p.age_days, logTvl: Math.log(Math.max(p.tvl_usd, 1)), has: (p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null) ? 1 : 0, family: familyOf(p.category) })); }
 function valueFeats(peer, use) {
   const f = [1, Math.log(peer.tvl)];
   if (use.growth) f.push(peer.growth / 100);
   if (use.chains) f.push(peer.chains);
+  if (use.tvl2) f.push((Math.log(peer.tvl) ** 2) / 100);
   if (use.age) f.push(Math.log(Math.max(peer.age, 1)));
   if (use.noise) f.push(peer.noise / 100);
   return f;
@@ -92,17 +89,28 @@ function predictLogRatio(p, vm) {
   return v;
 }
 function predictMultiple(p, vm) { return Math.min(MULT_MAX, Math.max(MULT_MIN, Math.exp(predictLogRatio(p, vm)))); }
-// Fit logit(has-token) = b0 + b1*(logTVL-17) + b2*ageYears on dated peers.
+// Family token rate: the share of dated peers in a family that have a token,
+// shrunk toward the base rate (K = SHRINK_K). Fitted from the snapshot's own
+// dated peers, at runtime.
+function famRateMap(dated, baseRate) {
+  const fams = {};
+  for (const d of dated) { const r = fams[d.family] || (fams[d.family] = { has: 0, n: 0 }); r.has += d.has; r.n++; }
+  const map = {};
+  for (const f of Object.keys(fams)) map[f] = (fams[f].has + SHRINK_K * baseRate) / (fams[f].n + SHRINK_K);
+  return map;
+}
+// Fit logit(has-token) = b0 + b1*(logTVL-17) + b2*ageYears + b3*familyTokenRate.
 function fitOdds(dated) {
-  const X = dated.map(d => [1, d.logTvl - 17, d.age / 365]);
   const y = dated.map(d => d.has);
+  const baseRate = y.reduce((s, v) => s + v, 0) / y.length;
+  const famRate = famRateMap(dated, baseRate);
+  const X = dated.map(d => [1, d.logTvl - 17, d.age / 365, famRate[d.family] ?? baseRate]);
   const w = logitFit(X, y, 1200);
   const aMax = Math.max(...dated.map(d => d.age));
-  const baseRate = y.reduce((s, v) => s + v, 0) / y.length;
-  return { w, aMax, baseRate: +baseRate.toFixed(3), n: dated.length };
+  return { w, aMax, baseRate: +baseRate.toFixed(3), n: dated.length, famRate };
 }
-function tokenProbAt(p, om, ageDays) { return sigmoid(om.w[0] + om.w[1] * (Math.log(Math.max(p.tvl_usd, 1)) - 17) + om.w[2] * (ageDays / 365)); }
-// Survival-conditional odds: P(token by the oldest cohort age, given no token by its own age).
+function tokenProbAt(p, om, ageDays) { return sigmoid(om.w[0] + om.w[1] * (Math.log(Math.max(p.tvl_usd, 1)) - 17) + om.w[2] * (ageDays / 365) + om.w[3] * (om.famRate[familyOf(p.category)] ?? om.baseRate)); }
+// Survival-conditional odds: P(token by the oldest cohort age, given none by its own age).
 function predictOdds(p, om) {
   const a = p.age_days ?? UNKNOWN_AGE;
   const odds = (tokenProbAt(p, om, om.aMax) - tokenProbAt(p, om, a)) / Math.max(1e-9, 1 - tokenProbAt(p, om, a));
@@ -152,8 +160,8 @@ function farmStepStrings(p, age) {
     return str;
   });
 }
-// Verdict waterfall: pool (5% of launch value) over estimated farmers, minus
-// gas, minus time at $20/hr, minus the T-bill cost of the deposit.
+// Verdict waterfall: pool (5% of launch value) over farmers, minus gas,
+// time at $20/hr, and the T-bill cost of the deposit.
 function farmVerdict(p, launchValue, plan) {
   const farmers = Math.min(100000, Math.max(25, Math.round(p.tvl_usd / 10000)));
   const pool = AIRDROP_SHARE * launchValue;
@@ -168,7 +176,7 @@ function farmVerdict(p, launchValue, plan) {
   const sens = f => { const n2 = (pool * f) / farmers - fees - timeCost - oppCost; return +(hours > 0 ? n2 / hours : n2).toFixed(1); };
   return { verdict, farmers, pool: Math.round(pool), gross: +gross.toFixed(2), fees: +fees.toFixed(2), hours: +hours.toFixed(1), timeCost: +timeCost.toFixed(2), oppCost: +oppCost.toFixed(2), net: +net.toFixed(2), netHour: +netHour.toFixed(1), sensHalf: sens(0.5), sensDouble: sens(2) };
 }
-// FNV-1a hash of the board's (slug, implied) pairs — the integrity checksum.
+// FNV-1a hash of the board's (slug, implied) pairs.
 function checksum(board) {
   let h = 0x811c9dc5;
   for (const r of board) { const s = r.slug + ':' + r.implied_value_usd + ';'; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } }
@@ -176,7 +184,7 @@ function checksum(board) {
 }
 function r4(n) { return Math.round(n * 1e4) / 1e4; }
 globalThis.MODEL = {
-  MODEL_VERSION: 'radar-4', familyOf, txCost, median, mulberry32, ols, logitFit, sigmoid,
+  MODEL_VERSION: 'radar-5', familyOf, txCost, median, mulberry32, ols, logitFit, sigmoid,
   pricedPeers, datedPeers, fitValue, predictLogRatio, predictMultiple, fitOdds, tokenProbAt, predictOdds,
   farmPlan, farmStepStrings, farmVerdict, checksum, r4,
   SHRINK_K, MULT_MIN, MULT_MAX, UNKNOWN_AGE, AIRDROP_SHARE, TIME_RATE, TBILL, BOOT_N, BOOT_SEED,
