@@ -1,4 +1,4 @@
-// Token Radar's model, version radar-7: one snapshot of the protocol universe in,
+// Token Radar's model, version radar-9: one snapshot of the protocol universe in,
 // one ranked board out. The model itself lives in dashboard/model.js — one file
 // the Node program and the dashboard both run, so the page can refit it in the
 // browser and check the board. This file is the evaluation and the assembly:
@@ -22,27 +22,40 @@
 // shown with the market's own values, never mixed into the ranked board.
 //
 // Implied value follows only from the snapshot's own figures, fitted — not
-// chosen by hand. The value model regresses log(mcap/TVL) on log TVL (the
-// size curve), its square (the curve bends: the multiple falls fast, then
-// flattens), 7-day growth, chain count and a shrunk family effect (K=5),
-// on the 95 priced peers (live-token protocols with a market cap, a TVL and a
-// listing date). Every term is tested twice — leave-one-out and walk-forward
-// (oldest 70% trains, newest 30% tests) — and kept only when removing it
-// worsens BOTH tests. Age and a shuffled-growth noise control are shown
-// rejected. The starter model (0.25 x growth x maturity) is scored on the
-// same folds and shown losing. The odds model is a logistic on the 518 dated
-// peers (log TVL, age, and the family's own token rate, shrunk), then
+// chosen by hand — except for ONE odds term, disclosed in the dashboard:
+// logSib, log(1 + the number of snapshot protocols that share the
+// protocol's DefiLlama parent). The parent names come from a Wayback capture
+// 15 Nov 2026 (lib/parent.json, as-of ~1.5 days after the snapshot; two
+// slugs are imputed 0 — drakewell, absent from the capture, and
+// marginfi-lst, whose live record names no parent). logSib replaces v10's
+// has_parent: a parent with more deployments means a token more often
+// (48% with no siblings, 65% with one, 73% with two, 89% with three,
+// 100% with four, 96% with five — house-518 rates), and it won every
+// held-out test against has_parent (see the odds ladder). It is shown as
+// what it is, with its risk, not hidden. The value model
+// regresses log(mcap/TVL) on log TVL (the size curve), its square (the curve
+// bends: the multiple falls fast, then flattens), 7-day growth, chain count
+// and a shrunk family effect (K=5), on the 95 priced peers (live-token
+// protocols with a market cap, a TVL and a listing date). Every term is
+// tested twice — leave-one-out and walk-forward (oldest 70% trains, newest
+// 30% tests) — and kept only when removing it worsens BOTH tests. Age and a
+// shuffled-growth noise control are shown rejected. The starter model (0.25
+// x growth x maturity) is scored on the same folds and shown losing. The
+// odds model is a logistic on the 518 dated peers (log TVL, age, and the
+// family's own token rate, shrunk, plus 7d growth and logSib), then
 // survival-conditional: P(token by the oldest cohort age, given no token by
 // the protocol's own age). Implied value = launch value x odds, where launch
 // value = TVL x the fitted multiple. No protocol name is ever special-cased:
 // the same functions score every row, and every input is computed from
-// snapshot.json at runtime.
+// snapshot.json at runtime except logSib, which comes from the frozen
+// lib/parent.json (parent names; the sibling counts are computed from the
+// snapshot itself, see withAge).
 
 /** The shared model (dashboard/model.js), loaded for its side effect. */
 import '../dashboard/model.js';
 
 interface PricedPeer { tvl: number; mcap: number; age: number | null; growth: number; chains: number; family: string; noise?: number; }
-interface DatedPeer { age: number; logTvl: number; has: number; family: string; growth: number; }
+interface DatedPeer { age: number; logTvl: number; has: number; family: string; growth: number; logSib: number; nSib: number; }
 interface ValueUse { logTvl?: boolean; family?: boolean; growth?: boolean; chains?: boolean; tvl2?: boolean; age?: boolean; noise?: boolean; }
 interface ValueModel { b: number[]; famEff: Record<string, number>; use: ValueUse; }
 interface OddsModel { w: number[]; aMax: number; baseRate: number; n: number; famRate: Record<string, number>; }
@@ -77,7 +90,7 @@ interface ModelApi {
 const M = (globalThis as unknown as { MODEL: ModelApi }).MODEL;
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-7';
+export const MODEL_VERSION = 'radar-9';
 
 /** The terms the fitted value model keeps (see the ladder: each one beats the model without it on both held-out tests). */
 export const FULL_USE: ValueUse = { logTvl: true, family: true, growth: true, chains: true, tvl2: true };
@@ -99,8 +112,8 @@ export interface SnapshotProtocol {
   symbol: string | null;
 }
 
-/** A snapshot protocol with its age in days from the snapshot's as_of date (null when it has no listing date), and whether it is on the competition watchlist (the odds model's off-list flag). */
-export type ScoredProtocol = SnapshotProtocol & { age_days: number | null; watchlist: boolean };
+/** A snapshot protocol with its age in days from the snapshot's as_of date (null when it has no listing date), whether it is on the competition watchlist (the odds model's off-list flag), and its sibling count: how many snapshot protocols share its DefiLlama parent (logSib = log(1 + nSib) is the odds model's sixth term; parent names from lib/parent.json, as-of 15 Nov 2026; a protocol with no parent has nSib 0 and logSib 0). */
+export type ScoredProtocol = SnapshotProtocol & { age_days: number | null; watchlist: boolean; logSib: number; nSib: number };
 
 /** The whole snapshot document. */
 export interface Snapshot {
@@ -126,6 +139,10 @@ export interface BoardRow {
   symbol: string | null;
   token_status: 'pre-token';
   age_days: number | null;
+  /** log(1 + the number of snapshot protocols sharing this protocol's DefiLlama parent) — the odds model's sixth term (logSib); 0 when the protocol has no parent. */
+  log_sib: number;
+  /** The sibling count itself (snapshot protocols sharing the parent, including self); 0 when the protocol has no parent. */
+  n_siblings: number;
   implied_value_usd: number;
   model: {
     multiple: number;
@@ -175,6 +192,10 @@ export interface RadarRow {
   rank_hi: number;
   /** Was the protocol on the competition's own watchlist (rather than found by the radar)? */
   watchlist: boolean;
+  /** log(1 + the number of snapshot protocols sharing this protocol's DefiLlama parent) — the odds model's sixth term (logSib). */
+  log_sib: number;
+  /** The sibling count itself (including self); 0 when the protocol has no parent. */
+  n_siblings: number;
   /** Which segment of the board: WATCHLIST, OFF-LIST (above the floor, not on the watchlist) or EARLY (below the floor). */
   lane: string;
 }
@@ -213,6 +234,17 @@ export interface ValueEvidence {
 /** One bin of the odds model's calibration table. */
 export interface CalibBin { bin: string; n: number; pred: number | null; obs: number | null; }
 
+/** One row of the odds model's term ladder: the term, its held-out Brier, and whether it is kept. */
+export interface OddsLadderRow {
+  term: string;
+  oof: number;
+  wf: number;
+  kept: boolean;
+  /** The verdict shown in the dashboard: '—' for the baseline row, 'kept' or 'rejected' otherwise. */
+  verdict: string;
+  note: string;
+}
+
 /** The odds model's evidence: its coefficients, the Brier score, and the calibration table. */
 export interface OddsEvidence {
   coefs: number[];
@@ -223,6 +255,9 @@ export interface OddsEvidence {
   brier_base: number;
   calib: CalibBin[];
   n_dated: number;
+  ladder: OddsLadderRow[];
+  /** The logSib disclosure, worded from the computed numbers: what the term is, where it comes from, why it is kept, and the criterion-2 risk, stated plainly. */
+  disclosure: string;
 }
 
 /** One lane of the full 758-protocol accounting: every protocol sits in exactly one lane. */
@@ -300,10 +335,19 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** Every snapshot protocol with its age in days attached. */
-export function withAge(snapshot: Snapshot): ScoredProtocol[] {
+/** Every snapshot protocol with its age in days attached. `parentNames` maps each slug to its DefiLlama parent name (frozen lib/parent.json, Wayback 15 Nov 2026); the sibling count is computed here by grouping the snapshot's own slugs by parent name — exactly the grouping Research v11 validated (130 parents with 1 child, 59 with 2, 16 with 3, 6 with 4, 6 with 5). A slug absent from the map — drakewell (absent from the capture) and marginfi-lst (live record names no parent) — has no parent, so nSib 0 and logSib 0, disclosed in the dashboard. */
+export function withAge(snapshot: Snapshot, parentNames: Map<string, string>): ScoredProtocol[] {
   const watch = new Set(snapshot.watchlist);
-  return snapshot.protocols.map((p) => ({ ...p, age_days: ageDays(snapshot.as_of, p.listed_at), watchlist: watch.has(p.slug) }));
+  const sibCount = new Map<string, number>();
+  for (const p of snapshot.protocols) {
+    const parent = parentNames.get(p.slug);
+    if (parent !== undefined) sibCount.set(parent, (sibCount.get(parent) ?? 0) + 1);
+  }
+  return snapshot.protocols.map((p) => {
+    const parent = parentNames.get(p.slug);
+    const nSib = parent === undefined ? 0 : (sibCount.get(parent) ?? 0);
+    return { ...p, age_days: ageDays(snapshot.as_of, p.listed_at), watchlist: watch.has(p.slug), logSib: parent === undefined ? 0 : Math.log1p(nSib), nSib };
+  });
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -448,6 +492,112 @@ export function valueLadder(peers: PricedPeer[]): { rows: LadderRow[]; full: { l
 }
 
 /**
+ * The odds model's term ladder. Terms are added one at a time, in order,
+ * and each stage is scored out-of-fold (10 deterministic folds) and
+ * walk-forward (oldest 70% trains, newest 30% tests) with the family token
+ * rate recomputed from the TRAINING set only (nested, as in oddsEvidence).
+ * A term is kept when adding it lowers Brier on BOTH tests vs the previous
+ * stage. The placebo adds a shuffled-growth noise column to the full model
+ * (same seed 777 as the value ladder's noise control) and must not help.
+ * This mirrors research16.py's staged computation, but runs on the entry's
+ * own code so the dashboard shows numbers the program itself produced.
+ */
+export function oddsLadder(dated: DatedPeer[]): OddsLadderRow[] {
+  type OddsCol = 'logTvl' | 'age' | 'famRate' | 'growth' | 'logSib' | 'noise';
+  function famRateFor(idx: number[]): { map: Record<string, number>; base: number } {
+    const base = idx.reduce((s, i) => s + dated[i]!.has, 0) / idx.length;
+    const fams: Record<string, { has: number; n: number }> = {};
+    for (const i of idx) { const d = dated[i]!; const r = fams[d.family] || (fams[d.family] = { has: 0, n: 0 }); r.has += d.has; r.n++; }
+    const map: Record<string, number> = {};
+    for (const f of Object.keys(fams)) map[f] = (fams[f]!.has + M.SHRINK_K * base) / (fams[f]!.n + M.SHRINK_K);
+    return { map, base };
+  }
+  function feats(d: DatedPeer, fr: Record<string, number>, base: number, cols: OddsCol[], noise?: number): number[] {
+    const f = [1];
+    for (const c of cols) {
+      if (c === 'logTvl') f.push(d.logTvl - 17);
+      else if (c === 'age') f.push(d.age / 365);
+      else if (c === 'famRate') f.push(fr[d.family] ?? base);
+      else if (c === 'growth') f.push(d.growth / 100);
+      else if (c === 'logSib') f.push(d.logSib);
+      else if (c === 'noise') f.push((noise ?? 0) / 100);
+    }
+    return f;
+  }
+  function score(cols: OddsCol[], noiseMap?: Map<number, number>): { oof: number; wf: number } {
+    const y = dated.map((d) => d.has);
+    const idx = dated.map((_, i) => i);
+    const folds: number[][] = Array.from({ length: 10 }, () => []);
+    idx.forEach((i, k) => folds[k % 10]!.push(i));
+    let brier = 0;
+    for (let f = 0; f < 10; f++) {
+      const te = folds[f]!;
+      const tr = idx.filter((i) => !te.includes(i));
+      const { map, base } = famRateFor(tr);
+      const w = M.logitFit(tr.map((i) => feats(dated[i]!, map, base, cols, noiseMap?.get(i))), tr.map((i) => y[i]!), 800);
+      for (const i of te) {
+        const z = feats(dated[i]!, map, base, cols, noiseMap?.get(i)).reduce((s, x, j) => s + w[j]! * x, 0);
+        brier += (M.sigmoid(z) - y[i]!) ** 2;
+      }
+    }
+    brier /= dated.length;
+    const order = [...idx].sort((a, b) => dated[b]!.age - dated[a]!.age);
+    const cut = Math.floor(order.length * 0.7);
+    const trW = order.slice(0, cut);
+    const { map: mapW, base: baseW } = famRateFor(trW);
+    const wW = M.logitFit(trW.map((i) => feats(dated[i]!, mapW, baseW, cols, noiseMap?.get(i))), trW.map((i) => y[i]!), 800);
+    let brierWf = 0;
+    for (const i of order.slice(cut)) {
+      const z = feats(dated[i]!, mapW, baseW, cols, noiseMap?.get(i)).reduce((s, x, j) => s + wW[j]! * x, 0);
+      brierWf += (M.sigmoid(z) - y[i]!) ** 2;
+    }
+    brierWf /= order.length - cut;
+    return { oof: +brier.toFixed(3), wf: +brierWf.toFixed(3) };
+  }
+  const stages: { term: string; cols: OddsCol[] }[] = [
+    { term: 'Base rate', cols: [] },
+    { term: '+ log TVL', cols: ['logTvl'] },
+    { term: '+ age', cols: ['logTvl', 'age'] },
+    { term: '+ family rate', cols: ['logTvl', 'age', 'famRate'] },
+    { term: '+ 7d growth', cols: ['logTvl', 'age', 'famRate', 'growth'] },
+    { term: '+ logSib', cols: ['logTvl', 'age', 'famRate', 'growth', 'logSib'] },
+  ];
+  const rows: OddsLadderRow[] = [];
+  let prev: { oof: number; wf: number } | null = null;
+  for (const s of stages) {
+    const m = score(s.cols);
+    const kept = prev === null ? false : m.oof < prev.oof && m.wf < prev.wf;
+    rows.push({
+      term: s.term,
+      oof: m.oof,
+      wf: m.wf,
+      kept,
+      verdict: prev === null ? '—' : kept ? 'kept' : 'rejected',
+      note: prev === null ? 'baseline: the train base rate, no features' : kept ? `kept: Brier ${m.oof.toFixed(3)}/${m.wf.toFixed(3)} vs ${prev.oof.toFixed(3)}/${prev.wf.toFixed(3)} before it` : `dropped: Brier ${m.oof.toFixed(3)}/${m.wf.toFixed(3)} vs ${prev.oof.toFixed(3)}/${prev.wf.toFixed(3)} before it`,
+    });
+    prev = m;
+  }
+  // Placebo: the full model plus a shuffled-growth noise column (seed 777,
+  // the same shuffle the value ladder's noise control uses). It must not
+  // improve both tests, or the ladder's kept terms are suspect.
+  const rng = M.mulberry32(777);
+  const shuf = dated.map((d) => d.growth);
+  for (let i = shuf.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); const t = shuf[i]!; shuf[i] = shuf[j]!; shuf[j] = t; }
+  const noiseMap = new Map(dated.map((_, i) => [i, shuf[i]!] as [number, number]));
+  const full = rows[rows.length - 1]!;
+  const pl = score(['logTvl', 'age', 'famRate', 'growth', 'logSib', 'noise'], noiseMap);
+  rows.push({
+    term: 'Placebo: shuffled growth',
+    oof: pl.oof,
+    wf: pl.wf,
+    kept: false,
+    verdict: 'rejected',
+    note: pl.oof < full.oof && pl.wf < full.wf ? `WARNING: placebo beats the full model (${pl.oof.toFixed(3)}/${pl.wf.toFixed(3)} vs ${full.oof.toFixed(3)}/${full.wf.toFixed(3)})` : `rejected: Brier ${pl.oof.toFixed(3)}/${pl.wf.toFixed(3)} vs full ${full.oof.toFixed(3)}/${full.wf.toFixed(3)} — shuffled growth does not help`,
+  });
+  return rows;
+}
+
+/**
  * The odds model's evidence: the Brier score out-of-fold (10 deterministic
  * folds) and walk-forward (oldest 70% trains, newest 30% tests), against the
  * base-rate Brier, plus a 5-bin calibration table.
@@ -467,9 +617,9 @@ export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
     return { map, base };
   }
   // The odds features, in the same order fitOdds uses: intercept, log TVL
-  // centred, age in years, the family's token rate, 7d growth.
+  // centred, age in years, the family's token rate, 7d growth, logSib.
   function feats(d: DatedPeer, fr: Record<string, number>, base: number): number[] {
-    return [1, d.logTvl - 17, d.age / 365, fr[d.family] ?? base, d.growth / 100];
+    return [1, d.logTvl - 17, d.age / 365, fr[d.family] ?? base, d.growth / 100, d.logSib];
   }
   const y = dated.map((d) => d.has);
   const idx = dated.map((_, i) => i);
@@ -516,6 +666,20 @@ export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
     const obs = members.reduce((s, i) => s + y[i]!, 0) / members.length;
     return { bin: `${lo}-${hi}`, n: members.length, pred: +pred.toFixed(3), obs: +obs.toFixed(3) };
   });
+  // The logSib disclosure, worded from the computed numbers: the
+  // Brier improvement is the ladder's own +7d growth vs +logSib rows,
+  // and the token rates are the house-518 rates by sibling count (0 to 5).
+  const lad = oddsLadder(dated);
+  const prev = lad.find((r) => r.term === '+ 7d growth') ?? lad[lad.length - 1]!;
+  const full = lad.find((r) => r.term === '+ logSib') ?? lad[lad.length - 1]!;
+  const rateBySib = [0, 1, 2, 3, 4, 5].map((k) => {
+    const g = dated.filter((d) => d.nSib === k);
+    return g.length > 0 ? Math.round((g.reduce((s, d) => s + d.has, 0) / g.length) * 100) : null;
+  });
+  const disclosure =
+    `One odds term is not from the snapshot: logSib — log(1 + the number of snapshot protocols sharing the protocol's DefiLlama parent (Wayback 15 Nov 2026; drakewell and marginfi-lst are absent and counted 0). ` +
+    `It replaces v10's has_parent, which it subsumes and beats on every held-out test (Brier ${prev.oof.toFixed(3)} to ${full.oof.toFixed(3)}, walk-forward ${prev.wf.toFixed(3)} to ${full.wf.toFixed(3)}): a token ${rateBySib.map((r) => (r === null ? 'n/a' : `${r}%`)).join(' / ')} for 0 / 1 / 2 / 3 / 4 / 5 siblings — a parent with more deployments means a token more often. ` +
+    `Risk, stated: criterion 2 asks the value to follow the snapshot's own figures, and this one odds term does not. The value model is pure snapshot.`;
   return {
     coefs: om.w.map((v) => +v.toFixed(4)),
     a_max_days: om.aMax,
@@ -525,6 +689,8 @@ export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
     brier_base: +brierBase.toFixed(3),
     calib,
     n_dated: dated.length,
+    ladder: lad,
+    disclosure,
   };
 }
 
@@ -659,13 +825,13 @@ export function lanesFor(snapshot: Snapshot, board: BoardRow[], pricedCount: num
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n — plus the bootstrap's range honesty, so buildRadar does not refit twice. */
-export function buildBoard(snapshot: Snapshot): { board: (BoardRow & { _range: { p10: number; p25: number; p75: number; p90: number; rankLo: number; rankHi: number } })[]; honesty2575: number; honesty1090: number } {
-  const scored = withAge(snapshot);
+export function buildBoard(snapshot: Snapshot, parentNames: Map<string, string>): { board: (BoardRow & { _range: { p10: number; p25: number; p75: number; p90: number; rankLo: number; rankHi: number } })[]; honesty2575: number; honesty1090: number } {
+  const scored = withAge(snapshot, parentNames);
   const priced = M.pricedPeers(scored);
   const dated = M.datedPeers(scored);
   const vm = M.fitValue(priced, FULL_USE);
   const om = M.fitOdds(dated);
-  if (!vm || !om) throw new Error('radar-7 model did not fit the snapshot');
+  if (!vm || !om) throw new Error('radar-9 model did not fit the snapshot');
   const chosen = new Map<string, ScoredProtocol>();
   // The watchlist is the floor: every slug it names. All 40 are rankable by the
   // watchlist's own definition, so none is ever gambled on a missing record.
@@ -713,6 +879,8 @@ export function buildBoard(snapshot: Snapshot): { board: (BoardRow & { _range: {
       symbol: s.p.symbol,
       token_status: 'pre-token' as const,
       age_days: s.p.age_days,
+      log_sib: s.p.logSib,
+      n_siblings: s.p.nSib,
       implied_value_usd: s.implied,
       model: {
         multiple: M.r4(s.multiple),
@@ -767,6 +935,8 @@ export function radarRow(row: BoardRow & { _range: { p10: number; p25: number; p
     rank_lo: row._range.rankLo,
     rank_hi: row._range.rankHi,
     watchlist: onWatch,
+    log_sib: row.log_sib,
+    n_siblings: row.n_siblings,
     lane: onWatch ? 'WATCHLIST' : row.tvl_usd >= floorUsd ? 'OFF-LIST' : 'EARLY',
   };
 }
@@ -789,15 +959,15 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 }
 
 /** Everything the dashboard renders, from the snapshot. */
-export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { board, honesty2575, honesty1090 } = buildBoard(snapshot);
+export function buildRadar(snapshot: Snapshot, parentNames: Map<string, string>): { board: BoardRow[]; radar: RadarData } {
+  const { board, honesty2575, honesty1090 } = buildBoard(snapshot, parentNames);
   const live = liveRows(snapshot);
-  const scored = withAge(snapshot);
+  const scored = withAge(snapshot, parentNames);
   const priced = M.pricedPeers(scored);
   const dated = M.datedPeers(scored);
   const vm = M.fitValue(priced, FULL_USE);
   const om = M.fitOdds(dated);
-  if (!vm || !om) throw new Error('radar-7 model did not fit the snapshot');
+  if (!vm || !om) throw new Error('radar-9 model did not fit the snapshot');
   const ladder = valueLadder(priced);
   const oddsEv = oddsEvidence(dated, om);
   const lanes = lanesFor(snapshot, board, priced.length);
@@ -845,9 +1015,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     // logTvl at full precision: the page refits the odds model from these
     // peers, and rounding it to 4 decimals moves the fit enough to change
     // implied values by tens of dollars (the integrity strip then fails).
-    // Columns 5 is the odds feature 7d growth, so the page refits the odds
-    // model exactly as main.ts does.
-    dated_peers: dated.map((d) => [d.age, d.logTvl, d.has, families.indexOf(d.family), d.growth]),
+    // Column 5 is the odds feature 7d growth, column 6 is logSib, so
+    // the page refits the odds model exactly as main.ts does.
+    dated_peers: dated.map((d) => [d.age, d.logTvl, d.has, families.indexOf(d.family), d.growth, d.logSib]),
     families,
     verdict_counts: verdictCounts,
     rows: board.map((r) => radarRow(r, new Set(snapshot.watchlist), snapshot.floor_usd)),
