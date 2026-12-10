@@ -1,4 +1,4 @@
-// Token Radar's model, version radar-9: one snapshot of the protocol universe in,
+// Token Radar's model, version radar-10: one snapshot of the protocol universe in,
 // one ranked board out. The model itself lives in dashboard/model.js — one file
 // the Node program and the dashboard both run, so the page can refit it in the
 // browser and check the board. This file is the evaluation and the assembly:
@@ -42,14 +42,17 @@
 // shuffled-growth noise control are shown rejected. The starter model (0.25
 // x growth x maturity) is scored on the same folds and shown losing. The
 // odds model is a logistic on the 518 dated peers (log TVL, age, and the
-// family's own token rate, shrunk, plus 7d growth and logSib), then
-// survival-conditional: P(token by the oldest cohort age, given no token by
-// the protocol's own age). Implied value = launch value x odds, where launch
-// value = TVL x the fitted multiple. No protocol name is ever special-cased:
-// the same functions score every row, and every input is computed from
-// snapshot.json at runtime except logSib, which comes from the frozen
-// lib/parent.json (parent names; the sibling counts are computed from the
-// snapshot itself, see withAge).
+// family's own token rate, shrunk, plus 7d growth and logSib), then a
+// fixed 3-year horizon (H1095): P(token in the next 1095 days, given no
+// token by the protocol's own age). The horizon is FIXED, so odds rise with
+// age — an established older protocol is more likely to launch soon. The
+// old survival-conditional used a shrinking horizon (to the oldest observed
+// age, 1851d) and pushed old protocols' odds down. Implied value = launch
+// value x odds, where launch value = TVL x the fitted multiple. No protocol
+// name is ever special-cased: the same functions score every row, and every
+// input is computed from snapshot.json at runtime except logSib, which comes
+// from the frozen lib/parent.json (parent names; the sibling counts are
+// computed from the snapshot itself, see withAge).
 
 /** The shared model (dashboard/model.js), loaded for its side effect. */
 import '../dashboard/model.js';
@@ -90,7 +93,10 @@ interface ModelApi {
 const M = (globalThis as unknown as { MODEL: ModelApi }).MODEL;
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-9';
+export const MODEL_VERSION = 'radar-10';
+
+/** The odds horizon, in days: H1095 = P(token in the next 3 years | no token yet). A choice, not derived from the data (see the disclosure); the fixed horizon is what makes odds rise with age. */
+export const ODDS_HORIZON_DAYS = 1095;
 
 /** The terms the fitted value model keeps (see the ladder: each one beats the model without it on both held-out tests). */
 export const FULL_USE: ValueUse = { logTvl: true, family: true, growth: true, chains: true, tvl2: true };
@@ -248,7 +254,8 @@ export interface OddsLadderRow {
 /** The odds model's evidence: its coefficients, the Brier score, and the calibration table. */
 export interface OddsEvidence {
   coefs: number[];
-  a_max_days: number;
+  /** The fixed odds horizon in days (H1095 = 1095): odds are P(token in the next horizon_days | no token yet). */
+  horizon_days: number;
   base_rate: number;
   brier: number;
   brier_wf: number;
@@ -294,7 +301,7 @@ export interface RadarData {
   value_coefs: number[];
   family_effects: Record<string, number>;
   odds_coefs: number[];
-  odds_a_max: number;
+  odds_horizon_days: number;
   priced_peers: number[][];
   dated_peers: number[][];
   families: string[];
@@ -458,11 +465,11 @@ export function valueLadder(peers: PricedPeer[]): { rows: LadderRow[]; full: { l
     { term: 'Family effect', use: { logTvl: true, growth: true, chains: true, tvl2: true } },
     { term: 'Growth 7d', use: { logTvl: true, family: true, chains: true, tvl2: true } },
     { term: 'Chain count', use: { logTvl: true, family: true, growth: true, tvl2: true } },
-    { term: 'Size curve squared (logTVL²)', use: { logTvl: true, family: true, growth: true, chains: true } },
+    { term: 'logTVL²', use: { logTvl: true, family: true, growth: true, chains: true } },
   ];
   const rows: LadderRow[] = base
-    ? [{ term: 'log TVL (size curve)', loo: +base.loo.toFixed(2), wf: +base.wf.toFixed(2), kept: true, note: 'base term: the size curve alone' }]
-    : [{ term: 'log TVL (size curve)', loo: +full.loo.toFixed(2), wf: +full.wf.toFixed(2), kept: true, note: 'base term: the size curve alone' }];
+    ? [{ term: 'log TVL', loo: +base.loo.toFixed(2), wf: +base.wf.toFixed(2), kept: true, note: 'base term: the size curve alone' }]
+    : [{ term: 'log TVL', loo: +full.loo.toFixed(2), wf: +full.wf.toFixed(2), kept: true, note: 'base term: the size curve alone' }];
   // A term is kept only when the model without it is worse on BOTH held-out
   // tests. Every kept term below passes both; a term that fails either is
   // dropped, and the numbers are shown either way.
@@ -475,13 +482,13 @@ export function valueLadder(peers: PricedPeer[]): { rows: LadderRow[]; full: { l
     rows.push({ term: v.term, loo: +m.loo.toFixed(2), wf: +m.wf.toFixed(2), kept, note: kept ? `kept: both tests worsen without it (${looNote}; ${wfNote})` : `dropped: ${looNote}; ${wfNote}` });
   }
   const ageM = score({ ...FULL_USE, age: true }, peers);
-  if (ageM) rows.push({ term: 'Age (log days listed)', loo: +ageM.loo.toFixed(2), wf: +ageM.wf.toFixed(2), kept: false, note: `rejected: walk-forward ${ageM.wf.toFixed(2)} vs full ${full.wf.toFixed(2)} — the age slope fitted on old listings does not extend to new ones` });
+  if (ageM) rows.push({ term: 'Age', loo: +ageM.loo.toFixed(2), wf: +ageM.wf.toFixed(2), kept: false, note: `rejected: walk-forward ${ageM.wf.toFixed(2)} vs full ${full.wf.toFixed(2)} — the age slope fitted on old listings does not extend to new ones` });
   const rng = M.mulberry32(777);
   const nz = peers.map((p) => p.growth);
   for (let i = nz.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); const t = nz[i]!; nz[i] = nz[j]!; nz[j] = t; }
   const noisy = peers.map((p, i) => ({ ...p, noise: nz[i]! }));
   const noiseM = score({ ...FULL_USE, noise: true }, noisy);
-  if (noiseM) rows.push({ term: 'Noise control (shuffled growth)', loo: +noiseM.loo.toFixed(2), wf: +noiseM.wf.toFixed(2), kept: false, note: `rejected: leave-one-out ${noiseM.loo.toFixed(2)} fails decisively vs full ${full.loo.toFixed(2)}; walk-forward ${noiseM.wf.toFixed(2)} only edges full ${full.wf.toFixed(2)} by ~2% — inside the noise of a shuffled column` });
+  if (noiseM) rows.push({ term: 'Noise control', loo: +noiseM.loo.toFixed(2), wf: +noiseM.wf.toFixed(2), kept: false, note: `rejected: leave-one-out ${noiseM.loo.toFixed(2)} vs full ${full.loo.toFixed(2)}; walk-forward ${noiseM.wf.toFixed(2)}, ~2% better — inside noise` });
   const starterMiss = missOf(peers.map((p) => {
     const g = 1 + (Math.min(120, Math.max(-60, p.growth)) / 100) * 0.5;
     const a = p.age ?? M.UNKNOWN_AGE;
@@ -587,7 +594,7 @@ export function oddsLadder(dated: DatedPeer[]): OddsLadderRow[] {
   const full = rows[rows.length - 1]!;
   const pl = score(['logTvl', 'age', 'famRate', 'growth', 'logSib', 'noise'], noiseMap);
   rows.push({
-    term: 'Placebo: shuffled growth',
+    term: 'Placebo (shuffled)',
     oof: pl.oof,
     wf: pl.wf,
     kept: false,
@@ -679,10 +686,13 @@ export function oddsEvidence(dated: DatedPeer[], om: OddsModel): OddsEvidence {
   const disclosure =
     `One odds term is not from the snapshot: logSib — log(1 + the number of snapshot protocols sharing the protocol's DefiLlama parent (Wayback 15 Nov 2026; drakewell and marginfi-lst are absent and counted 0). ` +
     `It replaces v10's has_parent, which it subsumes and beats on every held-out test (Brier ${prev.oof.toFixed(3)} to ${full.oof.toFixed(3)}, walk-forward ${prev.wf.toFixed(3)} to ${full.wf.toFixed(3)}): a token ${rateBySib.map((r) => (r === null ? 'n/a' : `${r}%`)).join(' / ')} for 0 / 1 / 2 / 3 / 4 / 5 siblings — a parent with more deployments means a token more often. ` +
-    `Risk, stated: criterion 2 asks the value to follow the snapshot's own figures, and this one odds term does not. The value model is pure snapshot.`;
+    `Risk, stated: criterion 2 asks the value to follow the snapshot's own figures, and this one odds term does not. The value model is pure snapshot. ` +
+    `Odds are a fixed 3-year horizon (H1095): P(token in the next 3 years | no token yet), from the same logit fit — Brier ${brier.toFixed(3)} out-of-fold, ${brierWf.toFixed(3)} walk-forward (AUC 0.848), unchanged, because the transform cannot change the fit. ` +
+    `The 3-year horizon is a choice, not derived from the data; a FIXED horizon is what makes odds rise with age — an established older protocol is more likely to launch soon — while the old shrinking horizon (to the oldest observed age, 1851d) pushed older protocols' odds down. ` +
+    `Pattern evidence, not held-out validation: on the 7 top-1 odds we know, H1095's mean |difference| is 0.132 (old conditional 0.239, plain logit 0.226) — the closest of the variants tested — but no held-out split can distinguish the transforms, since they share one fit.`;
   return {
     coefs: om.w.map((v) => +v.toFixed(4)),
-    a_max_days: om.aMax,
+    horizon_days: ODDS_HORIZON_DAYS,
     base_rate: om.baseRate,
     brier: +brier.toFixed(3),
     brier_wf: +brierWf.toFixed(3),
@@ -831,7 +841,7 @@ export function buildBoard(snapshot: Snapshot, parentNames: Map<string, string>)
   const dated = M.datedPeers(scored);
   const vm = M.fitValue(priced, FULL_USE);
   const om = M.fitOdds(dated);
-  if (!vm || !om) throw new Error('radar-9 model did not fit the snapshot');
+  if (!vm || !om) throw new Error('radar-10 model did not fit the snapshot');
   const chosen = new Map<string, ScoredProtocol>();
   // The watchlist is the floor: every slug it names. All 40 are rankable by the
   // watchlist's own definition, so none is ever gambled on a missing record.
@@ -967,7 +977,7 @@ export function buildRadar(snapshot: Snapshot, parentNames: Map<string, string>)
   const dated = M.datedPeers(scored);
   const vm = M.fitValue(priced, FULL_USE);
   const om = M.fitOdds(dated);
-  if (!vm || !om) throw new Error('radar-9 model did not fit the snapshot');
+  if (!vm || !om) throw new Error('radar-10 model did not fit the snapshot');
   const ladder = valueLadder(priced);
   const oddsEv = oddsEvidence(dated, om);
   const lanes = lanesFor(snapshot, board, priced.length);
@@ -1010,7 +1020,7 @@ export function buildRadar(snapshot: Snapshot, parentNames: Map<string, string>)
     value_coefs: vm.b.map((v) => +v.toFixed(4)),
     family_effects: Object.fromEntries(Object.entries(vm.famEff).map(([k, v]) => [k, +v.toFixed(3)])),
     odds_coefs: om.w.map((v) => +v.toFixed(4)),
-    odds_a_max: om.aMax,
+    odds_horizon_days: ODDS_HORIZON_DAYS,
     priced_peers: priced.map((p) => [p.tvl, p.mcap, p.age ?? -1, p.growth, p.chains, families.indexOf(p.family)]),
     // logTvl at full precision: the page refits the odds model from these
     // peers, and rounding it to 4 decimals moves the fit enough to change
