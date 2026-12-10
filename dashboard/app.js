@@ -1,4 +1,4 @@
-// Token Radar, radar-9. Reads window.RADAR + window.MODEL. Board,
+// Token Radar, radar-10. Reads window.RADAR + window.MODEL. Board,
 // filters, farm verdicts, detail dialog, evidence, scatter. No network:
 // refits in the browser and checks the board.
 (function () {
@@ -426,8 +426,8 @@
       el('p', null, 'Launch value = TVL x a fitted multiple: ',
         el('b', { text: 'log(multiple) = ' + v.coefs[0].toFixed(2) + ' - ' + Math.abs(v.coefs[1]).toFixed(2) + ' x log(TVL) ' + (v.coefs[2] >= 0 ? '+' : '-') + ' ' + Math.abs(v.coefs[2]).toFixed(2) + ' x growth/100 + ' + v.coefs[3].toFixed(2) + ' x chains + ' + v.coefs[4].toFixed(2) + ' x log(TVL)^2/100 + family effect' }),
         '. The size curve bends: the multiple falls fast, then flattens. Growth is negative: a TVL spike unmatched by market cap is worth less. ',
-        'Implied = launch x token odds, from a logistic on the 518 dated peers that are rankable or already have a token (log TVL, age, family rate, growth, logSib), survival-conditional. The 127 set-aside pre-token protocols never train the odds. Off-list was rejected: the watchlist is pre-token by construction.'),
-      el('div', { class: 'formula', text: 'implied = round(tvl x exp(' + v.coefs[0].toFixed(2) + ' - ' + Math.abs(v.coefs[1]).toFixed(2) + ' x log(tvl) ' + (v.coefs[2] >= 0 ? '+' : '-') + ' ' + Math.abs(v.coefs[2]).toFixed(2) + ' x growth/100 + ' + v.coefs[3].toFixed(2) + ' x chains + ' + v.coefs[4].toFixed(2) + ' x log(tvl)^2/100 + family) x odds )\nodds = (P(token by ' + o.a_max_days + 'd) - P(token by age)) / (1 - P(token by age)), P from logit(' + o.coefs.map(function (c) { return c.toFixed(3); }).join(', ') + ')' }),
+        'Implied = launch x token odds, from a logistic on the 518 dated peers that are rankable or already have a token (log TVL, age, family rate, growth, logSib), H1095 odds: P(token in the next 3 years | no token yet). The 127 set-aside pre-token protocols never train the odds. Off-list was rejected: the watchlist is pre-token by construction.'),
+      el('div', { class: 'formula', text: 'implied = round(tvl x exp(' + v.coefs[0].toFixed(2) + ' - ' + Math.abs(v.coefs[1]).toFixed(2) + ' x log(tvl) ' + (v.coefs[2] >= 0 ? '+' : '-') + ' ' + Math.abs(v.coefs[2]).toFixed(2) + ' x growth/100 + ' + v.coefs[3].toFixed(2) + ' x chains + ' + v.coefs[4].toFixed(2) + ' x log(tvl)^2/100 + family) x odds )\nodds = (P(token by age+' + o.horizon_days + 'd) - P(token by age)) / (1 - P(token by age)), P from logit(' + o.coefs.map(function (c) { return c.toFixed(3); }).join(', ') + ')' }),
       el('h3', { text: 'Term ladder — every term tested twice' }),
       el('p', { class: 'sub', text: 'Leave-one-out + walk-forward (oldest 70% train, newest 30% test), miss in x. A term stays only if removing it worsens both. Full: x' + v.loo.toFixed(2) + ' / x' + v.wf.toFixed(2) + '; starter: x' + v.starter_miss.toFixed(2) + '.' }),
       el('div', { class: 'table-wrap' }, miniTable(['Term', 'LOO', 'WF', 'Verdict', 'Why'], ladderRows)),

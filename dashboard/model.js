@@ -1,6 +1,6 @@
-// radar-9: one file for main.ts (Node) + dashboard. Deterministic.
-// launch=tvl x fitted multiple; odds=logistic on 518 peers + logSib
-// (Wayback 15 Nov 2026). Farm: 5% pool, gas, time $20/hr, T-bill; FARM $25/hr.
+// radar-10: one file for main.ts (Node) + dashboard. Deterministic.
+// launch=tvl x fitted multiple; odds=H1095 (P(token in next 3y | no token yet).
+// Farm: 5% pool, gas, time $20/hr, T-bill; FARM $25/hr.
 
 function mulberry32(a) { return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 function median(v) { if (!v.length) return null; const s = [...v].sort((a, b) => a - b), m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
@@ -51,6 +51,7 @@ function txCost(chain) {
 const SHRINK_K = 5, MULT_MIN = 0.01, MULT_MAX = 5.0, UNKNOWN_AGE = 365;
 const AIRDROP_SHARE = 0.05, TIME_RATE = 20, TBILL = 0.04, BOOT_N = 200, BOOT_SEED = 20261204;
 const PLAN_CAPITAL = 10000, FARM_MIN_HOUR = 25;
+const ODDS_HORIZON_DAYS = 1095;
 // House rule (competition.yaml:206).
 const HOUSE_EXCL = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -117,9 +118,10 @@ function fitOdds(dated) {
   return { w, aMax, baseRate: +baseRate.toFixed(3), n: dated.length, famRate };
 }
 function tokenProbAt(p, om, ageDays) { return sigmoid(om.w[0] + om.w[1] * (Math.log(Math.max(p.tvl_usd, 1)) - 17) + om.w[2] * (ageDays / 365) + om.w[3] * (om.famRate[familyOf(p.category)] ?? om.baseRate) + om.w[4] * ((p.change_7d ?? 0) / 100) + om.w[5] * (p.logSib ?? 0)); }
+// H1095: fixed horizon, so odds rise with age. Same logit fit as before.
 function predictOdds(p, om) {
   const a = p.age_days ?? UNKNOWN_AGE;
-  const odds = (tokenProbAt(p, om, om.aMax) - tokenProbAt(p, om, a)) / Math.max(1e-9, 1 - tokenProbAt(p, om, a));
+  const odds = (tokenProbAt(p, om, a + ODDS_HORIZON_DAYS) - tokenProbAt(p, om, a)) / Math.max(1e-9, 1 - tokenProbAt(p, om, a));
   return Math.min(0.99, Math.max(0.01, odds));
 }
 function farmPlan(p, age) {
@@ -186,7 +188,7 @@ function checksum(board) {
 }
 function r4(n) { return Math.round(n * 1e4) / 1e4; }
 globalThis.MODEL = {
-  MODEL_VERSION: 'radar-9', familyOf, txCost, median, mulberry32, ols, logitFit, sigmoid,
+  MODEL_VERSION: 'radar-10', familyOf, txCost, median, mulberry32, ols, logitFit, sigmoid,
   pricedPeers, datedPeers, fitValue, predictLogRatio, predictMultiple, fitOdds, tokenProbAt, predictOdds,
   farmPlan, farmStepStrings, farmVerdict, checksum, r4,
   SHRINK_K, MULT_MIN, MULT_MAX, UNKNOWN_AGE, AIRDROP_SHARE, TIME_RATE, TBILL, BOOT_N, BOOT_SEED,
