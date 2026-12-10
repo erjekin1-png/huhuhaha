@@ -1,15 +1,6 @@
-// Token Radar model, radar-7 — ONE file for main.ts (Node) and the dashboard.
-// Classic script, sets globalThis.MODEL. No Node APIs, no Date.now(), no
-// Math.random() — deterministic. launch = tvl x multiple, FITTED: log(multiple)
-// on log TVL, its square, 7d growth, chain count, shrunk FAMILY effect
-// (11 families, K=5). Category K=2 wins both held-out tests but loses WF80
-// and two rolling folds, and with house-rule odds it pushes the board above
-// the top-10 benchmark — held (see BUILD-REPORT-v6).
-// Odds = logistic (log TVL, age, family token rate, 7d growth), survival-
-// conditional, trained ONLY on the 518 dated peers that are rankable or
-// already have a token (house rule). implied = launch x odds.
-// Farm = waterfall (5% pool over farmers, minus gas, time $20/hr, T-bill on
-// a $10,000 deposit); FARM at $25/hr.
+// radar-9: one file for main.ts (Node) + dashboard. Deterministic.
+// launch=tvl x fitted multiple; odds=logistic on 518 peers + logSib
+// (Wayback 15 Nov 2026). Farm: 5% pool, gas, time $20/hr, T-bill; FARM $25/hr.
 
 function mulberry32(a) { return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 function median(v) { if (!v.length) return null; const s = [...v].sort((a, b) => a - b), m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
@@ -33,7 +24,6 @@ function logitFit(X, y, iters) {
   }
   return w;
 }
-// 53 categories -> 11 families.
 function familyOf(cat) {
   const c = (cat || '').toLowerCase();
   if (/lend|cdp|collateral/.test(c)) return 'Lending';
@@ -61,7 +51,7 @@ function txCost(chain) {
 const SHRINK_K = 5, MULT_MIN = 0.01, MULT_MAX = 5.0, UNKNOWN_AGE = 365;
 const AIRDROP_SHARE = 0.05, TIME_RATE = 20, TBILL = 0.04, BOOT_N = 200, BOOT_SEED = 20261204;
 const PLAN_CAPITAL = 10000, FARM_MIN_HOUR = 25;
-// House launch-candidate rule (competition.yaml:206), same as lib/model.ts.
+// House rule (competition.yaml:206).
 const HOUSE_EXCL = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
@@ -74,12 +64,11 @@ function isRankablePeer(p) {
   return true;
 }
 function pricedPeers(ps) { return ps.filter(p => p.mcap_usd > 0 && p.tvl_usd > 0 && p.listed_at).map(p => ({ tvl: p.tvl_usd, mcap: p.mcap_usd, age: p.age_days, growth: p.change_7d ?? 0, chains: p.chains.length, family: familyOf(p.category) })); }
-// Dated peers (growth 7d, 0 when unknown). Trained ONLY on the 518 dated
-// peers that are rankable or already have a token: the 127 set-aside
-// pre-token protocols can never appear on the board. No off-list flag
-// (watchlist is pre-token by construction; a fitted coefficient inverts
-// the board).
-function datedPeers(ps) { return ps.filter(p => p.listed_at).filter(p => hasToken(p) || isRankablePeer(p)).map(p => ({ age: p.age_days, logTvl: Math.log(Math.max(p.tvl_usd, 1)), has: hasToken(p) ? 1 : 0, family: familyOf(p.category), growth: p.change_7d ?? 0 })); }
+// Only the 518 rankable-or-tokened train the odds. logSib: log(1 + the
+// number of snapshot protocols sharing the protocol's DefiLlama parent;
+// 0 when it has none (drakewell and marginfi-lst, absent from the capture,
+// imputed 0).
+function datedPeers(ps) { return ps.filter(p => p.listed_at).filter(p => hasToken(p) || isRankablePeer(p)).map(p => ({ age: p.age_days, logTvl: Math.log(Math.max(p.tvl_usd, 1)), has: hasToken(p) ? 1 : 0, family: familyOf(p.category), growth: p.change_7d ?? 0, logSib: p.logSib ?? 0, nSib: p.nSib ?? 0 })); }
 function valueFeats(peer, use) {
   const f = [1, Math.log(peer.tvl)];
   if (use.growth) f.push(peer.growth / 100);
@@ -89,10 +78,7 @@ function valueFeats(peer, use) {
   if (use.noise) f.push(peer.noise / 100);
   return f;
 }
-// Fit log(mcap/TVL). Family effect: mean residual per family, shrunk
-// n/(n+K), K=5. Category K=2 wins both held-out tests (LOO x2.50 vs x2.69,
-// WF x2.51 vs x2.72) but loses WF80 and two rolling folds, and with the
-// house-rule odds it pushes the board above the benchmark — held.
+// Fit log(mcap/TVL); family effect shrunk n/(n+5). catK2 held.
 function fitValue(peers, use) {
   const y = peers.map(p => Math.log(p.mcap / p.tvl));
   const X = peers.map(p => valueFeats(p, use));
@@ -112,7 +98,6 @@ function predictLogRatio(p, vm) {
   return v;
 }
 function predictMultiple(p, vm) { return Math.min(MULT_MAX, Math.max(MULT_MIN, Math.exp(predictLogRatio(p, vm)))); }
-// Family token rate: share of dated peers in a family with a token, shrunk to base.
 function famRateMap(dated, baseRate) {
   const fams = {};
   for (const d of dated) { const r = fams[d.family] || (fams[d.family] = { has: 0, n: 0 }); r.has += d.has; r.n++; }
@@ -120,30 +105,26 @@ function famRateMap(dated, baseRate) {
   for (const f of Object.keys(fams)) map[f] = (fams[f].has + SHRINK_K * baseRate) / (fams[f].n + SHRINK_K);
   return map;
 }
-// Fit logit(has-token) on the 518 house-rule dated peers: b0 + b1*(logTVL-17)
-// + b2*ageYears + b3*familyTokenRate + b4*growth/100. An off-list term was
-// tested and rejected (it exploits the watchlist's construction).
+// Logit on 518 peers; off-list rejected. logSib kept: it lowers Brier
+// on every held-out fold — see the odds ladder.
 function fitOdds(dated) {
   const y = dated.map(d => d.has);
   const baseRate = y.reduce((s, v) => s + v, 0) / y.length;
   const famRate = famRateMap(dated, baseRate);
-  const X = dated.map(d => [1, d.logTvl - 17, d.age / 365, famRate[d.family] ?? baseRate, (d.growth ?? 0) / 100]);
+  const X = dated.map(d => [1, d.logTvl - 17, d.age / 365, famRate[d.family] ?? baseRate, (d.growth ?? 0) / 100, d.logSib ?? 0]);
   const w = logitFit(X, y, 1200);
   const aMax = Math.max(...dated.map(d => d.age));
   return { w, aMax, baseRate: +baseRate.toFixed(3), n: dated.length, famRate };
 }
-function tokenProbAt(p, om, ageDays) { return sigmoid(om.w[0] + om.w[1] * (Math.log(Math.max(p.tvl_usd, 1)) - 17) + om.w[2] * (ageDays / 365) + om.w[3] * (om.famRate[familyOf(p.category)] ?? om.baseRate) + om.w[4] * ((p.change_7d ?? 0) / 100)); }
-// Survival-conditional odds: P(token by oldest cohort age | none by own age).
+function tokenProbAt(p, om, ageDays) { return sigmoid(om.w[0] + om.w[1] * (Math.log(Math.max(p.tvl_usd, 1)) - 17) + om.w[2] * (ageDays / 365) + om.w[3] * (om.famRate[familyOf(p.category)] ?? om.baseRate) + om.w[4] * ((p.change_7d ?? 0) / 100) + om.w[5] * (p.logSib ?? 0)); }
 function predictOdds(p, om) {
   const a = p.age_days ?? UNKNOWN_AGE;
   const odds = (tokenProbAt(p, om, om.aMax) - tokenProbAt(p, om, a)) / Math.max(1e-9, 1 - tokenProbAt(p, om, a));
   return Math.min(0.99, Math.max(0.01, odds));
 }
-// One farm step: day, phase, text, cost $, minutes, tx count.
 function farmPlan(p, age) {
   const chain = p.chains.length ? p.chains[0] : 'its main chain';
   const gas = txCost(chain);
-  // One flat $10,000 deposit (T-bill cost is real, $33-66).
   const capital = PLAN_CAPITAL;
   const hold = age === null || age === undefined ? 30 : age < 180 ? 60 : age < 365 ? 45 : 30;
   const c = (p.category || '').toLowerCase(), name = p.name;
@@ -184,8 +165,6 @@ function farmStepStrings(p, age) {
     return str;
   });
 }
-// Verdict waterfall: pool (5% of launch) over farmers, minus gas, time
-// $20/hr, T-bill. FARM needs $25/hr.
 function farmVerdict(p, launchValue, plan) {
   const farmers = Math.min(100000, Math.max(25, Math.round(p.tvl_usd / 10000)));
   const pool = AIRDROP_SHARE * launchValue;
@@ -207,7 +186,7 @@ function checksum(board) {
 }
 function r4(n) { return Math.round(n * 1e4) / 1e4; }
 globalThis.MODEL = {
-  MODEL_VERSION: 'radar-7', familyOf, txCost, median, mulberry32, ols, logitFit, sigmoid,
+  MODEL_VERSION: 'radar-9', familyOf, txCost, median, mulberry32, ols, logitFit, sigmoid,
   pricedPeers, datedPeers, fitValue, predictLogRatio, predictMultiple, fitOdds, tokenProbAt, predictOdds,
   farmPlan, farmStepStrings, farmVerdict, checksum, r4,
   SHRINK_K, MULT_MIN, MULT_MAX, UNKNOWN_AGE, AIRDROP_SHARE, TIME_RATE, TBILL, BOOT_N, BOOT_SEED,
