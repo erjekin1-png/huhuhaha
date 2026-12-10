@@ -1,4 +1,4 @@
-// Token Radar, model radar-7 (Node 22, standard library only).
+// Token Radar, model radar-9 (Node 22, standard library only).
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or
 // --input <file|dir>), scores every rankable pre-token protocol with the
@@ -6,6 +6,13 @@
 // writes the ranked board to /output/board.json, and copies this repository's
 // dashboard/ and screenshots/ to /output. Last, it writes /output/dossier.json,
 // the summary the judge reads, with the vendored make.fun library.
+//
+// The odds model carries one term from outside the snapshot — logSib,
+// log(1 + the number of snapshot protocols sharing the protocol's
+// DefiLlama parent) — read from the frozen lib/parent.json (parent names,
+// Wayback capture 15 Nov 2026; the sibling counts are computed from the
+// snapshot itself; see lib/model.ts and the dashboard's evidence section
+// for the disclosure). Everything else is fitted from the snapshot itself.
 //
 // The dashboard is a static page, no framework and no network:
 // dashboard/index.html, dashboard/app.css and dashboard/app.js read
@@ -46,7 +53,16 @@ if (!existsSync(inputFile)) {
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
+// The frozen parent names (lib/parent.json): slug -> DefiLlama parent
+// name, as of the Wayback capture 15 Nov 2026. A slug absent from the file
+// (drakewell, marginfi-lst) has no parent name and is imputed logSib = 0.
+const parentFile = join(here, 'lib', 'parent.json');
+if (!existsSync(parentFile)) {
+  process.stderr.write('token radar: lib/parent.json is missing: the odds model needs the frozen parent names\n');
+  process.exit(2);
+}
+const parentNames = new Map<string, string>(Object.entries(JSON.parse(readFileSync(parentFile, 'utf8')) as Record<string, string>));
+const { board, radar } = buildRadar(snapshot, parentNames);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
   process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
